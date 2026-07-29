@@ -49,36 +49,29 @@ Two rules decide what lands in the tables, and both live in that script:
   mile up the crossroad from an exit is exactly what people mean by "right off
   the interstate". The junction also supplies the exit number and the shield.
 
-## Automation
+Overpass is a community service on a slot system, so the script asks as little
+of it as it can: the spatial tests run server-side via `around`, no geometry
+crosses the wire, and the work is scoped to the interstates the app's own
+Love's stops sit on, since a rest area on a road with no travel stops has
+nowhere to appear. That is a few dozen small queries rather than a few hundred
+heavy ones. Set `OVERPASS_URL` to use a mirror.
 
-| Workflow | Runs on | Does |
-| --- | --- | --- |
-| `ci.yml` | every push and PR | `--self-test` on the filter rules, then `tools/check.mjs` |
-| `refresh-pois.yml` | Mondays and manual dispatch | regenerates the OSM tables, validates them, commits only if they moved |
-| `refresh-pois.yml` | pushes that change the fetch script | `--smoke`: one interstate, a few seconds, writes nothing |
+Run `--smoke` first if you have changed the rules: one interstate, a few
+seconds, nothing written.
 
-`tools/check.mjs` is the guard worth knowing about. The app is one file with no
-build step and no server, so nothing else stands between a bad edit — or a bad
-scrape — and a broken page on someone's phone. It parses the inline script,
-checks the patch markers are intact, checks the palette arrays still line up,
-and checks every row of every table: field count, coordinates inside the lower
-48, two-letter states, interstate shields, no duplicate store numbers. Run it
-on any copy:
+## Checking
 
 ```sh
 node tools/check.mjs [path/to/index.html]
 ```
 
-The full refresh is deliberately not on every push. Overpass is a community
-service on a slot system, so the script asks as little of it as it can: the
-spatial tests run server-side via `around`, no geometry crosses the wire, and
-the work is scoped to the interstates the app's own Love's stops sit on, since
-a rest area on a road with no travel stops has nowhere to appear. A push that
-touches the script gets a one-interstate smoke run instead, which answers "does
-the scraper still work" in seconds.
-
-Set an `OVERPASS_URL` repository variable to point at a mirror. Note that the
-weekly schedule only fires from the default branch.
+Worth running after any edit, and after every scrape. The app is one file with
+no build step and no server, so nothing else stands between a bad edit — or a
+bad refresh — and a broken page on someone's phone. It parses the inline
+script, checks the patch markers are intact, checks the palette arrays still
+line up, and checks every row of every table: field count, coordinates inside
+the lower 48, two-letter states, interstate shields, no duplicate store
+numbers. It exits non-zero and names what is wrong.
 
 Rest area and McDonald's data © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
 Store data from loves.com.
