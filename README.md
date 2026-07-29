@@ -54,7 +54,8 @@ Two rules decide what lands in the tables, and both live in that script:
 | Workflow | Runs on | Does |
 | --- | --- | --- |
 | `ci.yml` | every push and PR | `--self-test` on the filter rules, then `tools/check.mjs` |
-| `refresh-pois.yml` | Mondays, manual dispatch, and pushes that change the fetch script | regenerates the OSM tables, validates them, commits only if they moved |
+| `refresh-pois.yml` | Mondays and manual dispatch | regenerates the OSM tables, validates them, commits only if they moved |
+| `refresh-pois.yml` | pushes that change the fetch script | `--smoke`: one interstate, a few seconds, writes nothing |
 
 `tools/check.mjs` is the guard worth knowing about. The app is one file with no
 build step and no server, so nothing else stands between a bad edit — or a bad
@@ -68,10 +69,16 @@ on any copy:
 node tools/check.mjs [path/to/index.html]
 ```
 
-The refresh workflow is deliberately not on every push — one run issues a few
-hundred Overpass queries, and a README fix is no reason to re-scrape the
-country. Set an `OVERPASS_URL` repository variable to point it at a mirror.
-Note that the weekly schedule only fires from the default branch.
+The full refresh is deliberately not on every push. Overpass is a community
+service on a slot system, so the script asks as little of it as it can: the
+spatial tests run server-side via `around`, no geometry crosses the wire, and
+the work is scoped to the interstates the app's own Love's stops sit on, since
+a rest area on a road with no travel stops has nowhere to appear. A push that
+touches the script gets a one-interstate smoke run instead, which answers "does
+the scraper still work" in seconds.
+
+Set an `OVERPASS_URL` repository variable to point at a mirror. Note that the
+weekly schedule only fires from the default branch.
 
 Rest area and McDonald's data © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
 Store data from loves.com.

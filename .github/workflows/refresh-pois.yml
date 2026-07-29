@@ -1,10 +1,16 @@
 name: Refresh OSM layers
 
 # The runner has the outbound access this data needs, which is the whole reason
-# this workflow exists. It is deliberately NOT on every push: one run issues a
-# few hundred Overpass queries and takes minutes, and pushing a README fix is no
-# reason to re-scrape the country. It runs weekly, on demand, and when the rules
-# in the fetch script itself change — which is when the output can actually differ.
+# this workflow exists.
+#
+# A push that changes the fetch script runs it in --smoke mode: one interstate,
+# a few seconds, nothing written. That answers "does the scraper still work"
+# without re-scraping the country, which is the only question a push can raise
+# and the only one worth asking of a shared public API on every commit.
+#
+# The real refresh runs weekly or on demand. It is deliberately not on push:
+# Overpass is a community service on a slot system, and a full run is dozens of
+# queries no README fix has any business triggering.
 on:
   workflow_dispatch:
     inputs:
@@ -37,11 +43,12 @@ jobs:
         with:
           node-version: '22'
 
+      # smoke on push, full run on schedule and dispatch
       - name: Fetch rest areas and McDonald's
         env:
           # optional repository variable, for pointing at an Overpass mirror
           OVERPASS_URL: ${{ vars.OVERPASS_URL }}
-        run: node tools/fetch-pois.mjs ${{ inputs.mode == 'smoke' && '--smoke' || '' }}
+        run: node tools/fetch-pois.mjs ${{ (github.event_name == 'push' || inputs.mode == 'smoke') && '--smoke' || '' }}
 
       # never commit a table the app would choke on
       - name: Validate
