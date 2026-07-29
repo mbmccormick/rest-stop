@@ -4,6 +4,7 @@
  *
  *   node tools/fetch-pois.mjs            # fetch everything, rewrite index.html
  *   node tools/fetch-pois.mjs --dry      # fetch and report, write nothing
+ *   node tools/fetch-pois.mjs --smoke    # one box, seconds, proves the endpoint works
  *   node tools/fetch-pois.mjs --self-test  # exercise the filters, no network
  *
  * Needs plain outbound HTTPS to an Overpass endpoint and takes a few minutes:
@@ -191,11 +192,20 @@ const BOXES = (() => {                     // CONUS in ~5° boxes
   return out;
 })();
 
+/* Overpass answers 406 to a request that will not say who it is — node's fetch
+   sends "User-Agent: node" — and their usage policy asks for a real one anyway,
+   so identify the project and point at the repo. */
+const UA = 'rest-stop/1.0 (+https://github.com/mbmccormick/rest-stop)';
+
 async function overpass(query, tries = 4) {
   for (let i = 0; i < tries; i++) {
     const res = await fetch(ENDPOINT, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept': 'application/json',
+        'User-Agent': UA,
+      },
       body: new URLSearchParams({ data: query }),
     });
     if (res.ok) return (await res.json()).elements || [];
@@ -210,9 +220,11 @@ async function overpass(query, tries = 4) {
   throw new Error('overpass: retries exhausted');
 }
 
+const SMOKE = process.argv.includes('--smoke');
+
 async function sweep(label, build) {
   const all = [];
-  for (const [s, w, n, e] of BOXES) {
+  for (const [s, w, n, e] of (SMOKE ? [[38, -95, 40, -93]] : BOXES)) {
     const bbox = `${s},${w},${n},${e}`;
     process.stdout.write(`  ${label} ${bbox} … `);
     const els = await overpass(build(bbox));
@@ -224,7 +236,8 @@ async function sweep(label, build) {
 }
 
 async function main() {
-  const dry = process.argv.includes('--dry');
+  const dry = process.argv.includes('--dry') || SMOKE;
+  if (SMOKE) console.log('smoke run: one box over western Missouri, nothing written\n');
 
   console.log('interstate carriageways');
   const ways = (await sweep('ways', b =>

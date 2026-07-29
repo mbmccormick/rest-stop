@@ -7,6 +7,12 @@ name: Refresh OSM layers
 # in the fetch script itself change — which is when the output can actually differ.
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'full scrape, or a one-box smoke test of the endpoint'
+        type: choice
+        options: [full, smoke]
+        default: full
   schedule:
     - cron: '17 7 * * 1'          # Mondays, 07:17 UTC
   push:
@@ -35,7 +41,7 @@ jobs:
         env:
           # optional repository variable, for pointing at an Overpass mirror
           OVERPASS_URL: ${{ vars.OVERPASS_URL }}
-        run: node tools/fetch-pois.mjs
+        run: node tools/fetch-pois.mjs ${{ inputs.mode == 'smoke' && '--smoke' || '' }}
 
       # never commit a table the app would choke on
       - name: Validate
