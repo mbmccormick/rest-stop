@@ -49,5 +49,29 @@ Two rules decide what lands in the tables, and both live in that script:
   mile up the crossroad from an exit is exactly what people mean by "right off
   the interstate". The junction also supplies the exit number and the shield.
 
+## Automation
+
+| Workflow | Runs on | Does |
+| --- | --- | --- |
+| `ci.yml` | every push and PR | `--self-test` on the filter rules, then `tools/check.mjs` |
+| `refresh-pois.yml` | Mondays, manual dispatch, and pushes that change the fetch script | regenerates the OSM tables, validates them, commits only if they moved |
+
+`tools/check.mjs` is the guard worth knowing about. The app is one file with no
+build step and no server, so nothing else stands between a bad edit — or a bad
+scrape — and a broken page on someone's phone. It parses the inline script,
+checks the patch markers are intact, checks the palette arrays still line up,
+and checks every row of every table: field count, coordinates inside the lower
+48, two-letter states, interstate shields, no duplicate store numbers. Run it
+on any copy:
+
+```sh
+node tools/check.mjs [path/to/index.html]
+```
+
+The refresh workflow is deliberately not on every push — one run issues a few
+hundred Overpass queries, and a README fix is no reason to re-scrape the
+country. Set an `OVERPASS_URL` repository variable to point it at a mirror.
+Note that the weekly schedule only fires from the default branch.
+
 Rest area and McDonald's data © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
 Store data from loves.com.
