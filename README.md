@@ -49,5 +49,29 @@ Two rules decide what lands in the tables, and both live in that script:
   mile up the crossroad from an exit is exactly what people mean by "right off
   the interstate". The junction also supplies the exit number and the shield.
 
+Overpass is a community service on a slot system, so the script asks as little
+of it as it can: the spatial tests run server-side via `around`, no geometry
+crosses the wire, and the work is scoped to the interstates the app's own
+Love's stops sit on, since a rest area on a road with no travel stops has
+nowhere to appear. That is a few dozen small queries rather than a few hundred
+heavy ones. Set `OVERPASS_URL` to use a mirror.
+
+Run `--smoke` first if you have changed the rules: one interstate, a few
+seconds, nothing written.
+
+## Checking
+
+```sh
+node tools/check.mjs [path/to/index.html]
+```
+
+Worth running after any edit, and after every scrape. The app is one file with
+no build step and no server, so nothing else stands between a bad edit — or a
+bad refresh — and a broken page on someone's phone. It parses the inline
+script, checks the patch markers are intact, checks the palette arrays still
+line up, and checks every row of every table: field count, coordinates inside
+the lower 48, two-letter states, interstate shields, no duplicate store
+numbers. It exits non-zero and names what is wrong.
+
 Rest area and McDonald's data © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
 Store data from loves.com.

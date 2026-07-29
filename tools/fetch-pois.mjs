@@ -2,34 +2,49 @@
 /**
  * Builds the REST_RAW and MCD_RAW tables in index.html from OpenStreetMap.
  *
- *   node tools/fetch-pois.mjs            # fetch everything, rewrite index.html
+ *   node tools/fetch-pois.mjs            # refresh everything, rewrite index.html
  *   node tools/fetch-pois.mjs --dry      # fetch and report, write nothing
- *   node tools/fetch-pois.mjs --self-test  # exercise the filters, no network
+ *   node tools/fetch-pois.mjs --smoke    # one interstate, seconds, writes nothing
+ *   node tools/fetch-pois.mjs --self-test  # exercise the rules, no network
  *
- * Needs plain outbound HTTPS to an Overpass endpoint and takes a few minutes:
- * CONUS is walked as a grid of boxes because a nationwide query times out.
+ * HOW IT ASKS
+ *
+ * The first version of this walked CONUS in a grid and pulled every interstate
+ * carriageway with `out geom`, then did the proximity maths locally. That is
+ * the whole country's motorway network over the wire, it earned a string of
+ * 429s and 504s from the public endpoint inside two minutes, and it deserved
+ * them. Overpass can do the spatial work itself, so now it does: `around` on a
+ * way set asks the server for things near a road without ever sending the road.
+ *
+ * The work is also scoped to the shields the app can actually display — the
+ * interstates its own Love's stops sit on, read out of RAW — because a rest
+ * area on a road with no travel stops has nowhere to appear. That turns a few
+ * hundred heavy nationwide queries into a few dozen small ones, which is both
+ * far likelier to finish and a great deal politer.
  *
  * WHAT COUNTS
  *
- * Rest areas: highway=rest_area or highway=services within REST_MI of an
+ * Rest areas: highway=rest_area or highway=services within REST_M of an
  * interstate carriageway. That distance is the whole definition of "interstate
  * rest area" — a welcome centre on a US highway two miles away is not one.
  *
  * McDonald's: "directly off an interstate" is measured from the interchange,
- * not from the pavement. A store 400 ft from the centerline but with no exit
- * for six miles is useless to a driver, and one a half mile up the crossroad
- * from an exit is exactly what people mean. So the test is distance to the
- * nearest motorway_junction node on an interstate, and that junction also
- * hands over the exit number and the shield the store gets filed under.
+ * not the pavement. A store 400 ft from the centerline but with no exit for
+ * six miles is useless to a driver, and one a half mile up the crossroad from
+ * an exit is exactly what people mean. So the catchment is MCD_M around the
+ * motorway_junction nodes, and the nearest of those also hands over the exit
+ * number the app puts on the card.
  */
 
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const ENDPOINT = process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter';
-const REST_MI = 0.25;   // rest area → interstate carriageway
-const MCD_MI  = 0.50;   // McDonald's → interstate interchange
+const REST_M = 400;     // rest area → interstate carriageway, metres
+const MCD_M  = 800;     // McDonald's → interstate interchange, metres
+const MCD_MI = 0.55;    // the same bound in miles, re-checked locally
 const DEDUPE_MI = 0.06; // OSM often carries a node and a building for one store
+const PACE_MS = 2500;   // between queries
 
 /* ---------- geometry (mirrors the app's own helpers) ---------- */
 const R = 3958.8, rad = d => d * Math.PI / 180;
@@ -84,17 +99,18 @@ export function nearestJunction(lat, lon, jgrid, limitMi = MCD_MI) {
   return bd <= limitMi ? { junction: best, mi: bd } : null;
 }
 
-/** Nearest interstate carriageway segment, or null past the cutoff. */
-export function nearestInterstate(lat, lon, wgrid, limitMi = REST_MI) {
-  let best = null, bd = Infinity;
-  for (const w of wgrid.near(lat, lon)) {
-    for (let i = 0; i < w.geom.length - 1; i++) {
-      const a = w.geom[i], b = w.geom[i + 1];
-      const d = segDist(lat, lon, a.lat, a.lon, b.lat, b.lon);
-      if (d < bd) { bd = d; best = w; }
-    }
-  }
-  return bd <= limitMi ? { way: best, mi: bd } : null;
+/** The interstates the app can place a POI on: the ones its Love's stops sit on. */
+export function shieldsFrom(html) {
+  const m = /const RAW = (\[[\s\S]*?\]);/.exec(html);
+  if (!m) throw new Error('RAW not found in index.html');
+  const refs = new Set();
+  for (const row of JSON.parse(m[1])) if (/^I-\d+$/.test(row[6])) refs.add(row[6]);
+  return [...refs].sort((a, b) => +a.slice(2) - +b.slice(2));
+}
+
+/** Overpass ref match for one shield: refs read "I 70", "I-70", "US 40;I 70". */
+export function refRegex(shield) {
+  return `(^|;)[ ]*I[ -]${shield.slice(2)}[ ]*($|;)`;
 }
 
 /** Interstate refs come through as "I 70", "I-70;I-76", "I 70;US 40". */
@@ -125,27 +141,29 @@ export function dedupe(rows, limitMi = DEDUPE_MI) {
   return kept;
 }
 
-export function buildRestAreas(elements, wgrid) {
+/* The server has already limited these to things beside this shield, so the
+   road is known and only the presentable fields are left to pull out. */
+export function buildRestAreas(elements, hwy) {
   const out = [];
   for (const el of elements) {
     const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
     if (lat == null || lon == null) continue;
     const t = el.tags || {};
-    const hit = nearestInterstate(lat, lon, wgrid);
-    if (!hit) continue;                                   // not on an interstate
-    const hwy = normRef(hit.way.ref);
-    if (!hwy) continue;
-    const dir = /north/i.test(t.direction) ? 'North' : /south/i.test(t.direction) ? 'South'
-              : /east/i.test(t.direction) ? 'East' : /west/i.test(t.direction) ? 'West' : '';
+    const d = t.direction || '';
+    const dir = /north/i.test(d) ? 'North' : /south/i.test(d) ? 'South'
+              : /east/i.test(d) ? 'East' : /west/i.test(d) ? 'West' : '';
     out.push({
-      lat, lon, st: t['addr:state'] || hit.way.st || '', hwy, exit: exitOf(t),
+      lat, lon, st: (t['addr:state'] || '').slice(0, 2), hwy, exit: exitOf(t),
       name: (t.name || '').slice(0, 40), dir,
     });
   }
   return dedupe(out);
 }
 
-export function buildMcds(elements, jgrid) {
+/* Same, except the nearest interchange is still worth finding locally: it is
+   what supplies the exit number, and it re-checks the catchment the server
+   applied so a stray result cannot slip through. */
+export function buildMcds(elements, jgrid, hwy) {
   const out = [];
   for (const el of elements) {
     const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
@@ -156,8 +174,8 @@ export function buildMcds(elements, jgrid) {
     out.push({
       lat, lon,
       city: (t['addr:city'] || '').slice(0, 28),
-      st: (t['addr:state'] || hit.junction.st || '').slice(0, 2),
-      hwy: hit.junction.hwy,
+      st: (t['addr:state'] || '').slice(0, 2),
+      hwy,
       exit: hit.junction.exit || '',
     });
   }
@@ -183,26 +201,42 @@ export function patch(html, name, rows) {
 }
 
 /* ---------- overpass ---------- */
-const BOXES = (() => {                     // CONUS in ~5° boxes
-  const out = [];
-  for (let lat = 24; lat < 50; lat += 5)
-    for (let lon = -125; lon < -66; lon += 5)
-      out.push([lat, lon, Math.min(lat + 5, 50), Math.min(lon + 5, -66)]);
-  return out;
-})();
 
-async function overpass(query, tries = 4) {
-  for (let i = 0; i < tries; i++) {
-    const res = await fetch(ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ data: query }),
-    });
+/* Overpass answers 406 to a request that will not say who it is — node's fetch
+   introduces itself as "node" — and their usage policy asks for a real one
+   anyway, so name the project and point at the repo. */
+const UA = 'rest-stop/1.0 (+https://github.com/mbmccormick/rest-stop)';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* The public endpoint runs a slot system, and a throttled client that retries
+   in two seconds is just asking again for the same refusal. Back off in the
+   tens of seconds and mean it. */
+const BACKOFF = [5, 15, 30, 60, 90];
+
+async function overpass(query) {
+  for (let i = 0; i <= BACKOFF.length; i++) {
+    let res;
+    try {
+      res = await fetch(ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'application/json',
+          'User-Agent': UA,
+        },
+        body: new URLSearchParams({ data: query }),
+      });
+    } catch (e) {
+      if (i === BACKOFF.length) throw e;
+      console.warn(`    network error (${e.message}), retrying in ${BACKOFF[i]}s`);
+      await sleep(BACKOFF[i] * 1000);
+      continue;
+    }
     if (res.ok) return (await res.json()).elements || [];
-    if (res.status === 429 || res.status === 504) {
-      const wait = 2 ** (i + 1) * 1000;
-      console.warn(`  overpass ${res.status}, retrying in ${wait / 1000}s`);
-      await new Promise(r => setTimeout(r, wait));
+    if ([429, 503, 504].includes(res.status)) {
+      if (i === BACKOFF.length) throw new Error(`overpass ${res.status}: still throttled after ${BACKOFF.length} waits`);
+      console.warn(`    overpass ${res.status}, waiting ${BACKOFF[i]}s`);
+      await sleep(BACKOFF[i] * 1000);
       continue;
     }
     throw new Error(`overpass ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -210,107 +244,118 @@ async function overpass(query, tries = 4) {
   throw new Error('overpass: retries exhausted');
 }
 
-async function sweep(label, build) {
-  const all = [];
-  for (const [s, w, n, e] of BOXES) {
-    const bbox = `${s},${w},${n},${e}`;
-    process.stdout.write(`  ${label} ${bbox} … `);
-    const els = await overpass(build(bbox));
-    console.log(els.length);
-    all.push(...els);
-    await new Promise(r => setTimeout(r, 1200));   // be a good Overpass citizen
-  }
-  return all;
-}
+/* three small questions per shield, none of which move any geometry */
+const Q = {
+  junctions: ref => `[out:json][timeout:120];
+    way[highway=motorway][ref~"${ref}"]->.i;
+    node(w.i)[highway=motorway_junction];
+    out;`,
+  rest: ref => `[out:json][timeout:120];
+    way[highway=motorway][ref~"${ref}"]->.i;
+    (
+      node(around.i:${REST_M})[highway~"^(rest_area|services)$"];
+      way(around.i:${REST_M})[highway~"^(rest_area|services)$"];
+    );
+    out center tags;`,
+  mcd: ref => `[out:json][timeout:120];
+    way[highway=motorway][ref~"${ref}"]->.i;
+    node(w.i)[highway=motorway_junction]->.j;
+    nwr(around.j:${MCD_M})["brand:wikidata"="Q38076"];
+    out center tags;`,
+};
 
 async function main() {
-  const dry = process.argv.includes('--dry');
+  const smoke = process.argv.includes('--smoke');
+  const dry = process.argv.includes('--dry') || smoke;
 
-  console.log('interstate carriageways');
-  const ways = (await sweep('ways', b =>
-    `[out:json][timeout:180];way["highway"="motorway"]["ref"~"^I[ -][0-9]+"](${b});out geom tags;`))
-    .filter(w => w.geometry?.length > 1)
-    .map(w => ({ ref: w.tags.ref, st: '', geom: w.geometry }))
-    .filter(w => normRef(w.ref));
+  const file = new URL('../index.html', import.meta.url);
+  let html = await readFile(file, 'utf8');
+  const shields = smoke ? ['I-70'] : shieldsFrom(html);
+  console.log(`${shields.length} shield${shields.length > 1 ? 's' : ''}: ${shields.join(' ')}`);
+  if (dry) console.log('(nothing will be written)');
 
-  console.log('interchanges');
-  const junctions = (await sweep('exits', b =>
-    `[out:json][timeout:180];node["highway"="motorway_junction"](${b});out;`))
-    .map(j => ({ lat: j.lat, lon: j.lon, exit: exitOf(j.tags), hwy: null, st: '', tags: j.tags }));
+  const rest = [], mcd = [];
+  for (const hwy of shields) {
+    const ref = refRegex(hwy);
+    process.stdout.write(`  ${hwy} … `);
 
-  // A junction node carries no shield of its own, so borrow the nearest carriageway's.
-  const wgrid = grid(ways.flatMap(w => w.geom.map(g => ({ lat: g.lat, lon: g.lon, w }))).map(p => ({ ...p, geom: [p] })), 0.5);
-  const wayGrid = {
-    near(lat, lon) {
-      const seen = new Set(), out = [];
-      for (const p of wgrid.near(lat, lon)) if (!seen.has(p.w)) { seen.add(p.w); out.push(p.w); }
-      return out;
-    }
-  };
-  for (const j of junctions) {
-    const hit = nearestInterstate(j.lat, j.lon, wayGrid, 0.15);
-    j.hwy = hit ? normRef(hit.way.ref) : null;
+    const junctions = (await overpass(Q.junctions(ref)))
+      .map(j => ({ lat: j.lat, lon: j.lon, exit: exitOf(j.tags) }));
+    await sleep(PACE_MS);
+
+    const r = buildRestAreas(await overpass(Q.rest(ref)), hwy);
+    await sleep(PACE_MS);
+
+    const m = buildMcds(await overpass(Q.mcd(ref)), grid(junctions), hwy);
+    await sleep(PACE_MS);
+
+    rest.push(...r); mcd.push(...m);
+    console.log(`${junctions.length} exits · ${r.length} rest areas · ${m.length} McDonald's`);
   }
-  const onInterstate = junctions.filter(j => j.hwy);
-  console.log(`  ${onInterstate.length} of ${junctions.length} interchanges are interstate`);
 
-  console.log('rest areas');
-  const restEls = await sweep('rest', b =>
-    `[out:json][timeout:180];nwr["highway"~"^(rest_area|services)$"](${b});out center tags;`);
-
-  console.log("McDonald's");
-  const mcdEls = await sweep('mcd', b =>
-    `[out:json][timeout:180];nwr["amenity"="fast_food"]["brand:wikidata"="Q38076"](${b});out center tags;`);
-
-  const rest = buildRestAreas(restEls, wayGrid);
-  const mcd = buildMcds(mcdEls, grid(onInterstate, 0.5));
-  console.log(`\n  rest areas: ${rest.length} of ${restEls.length} are on an interstate`);
-  console.log(`  McDonald's: ${mcd.length} of ${mcdEls.length} are off an interstate exit`);
+  const restAll = dedupe(rest), mcdAll = dedupe(mcd);
+  console.log(`\ntotal: ${restAll.length} rest areas, ${mcdAll.length} McDonald's`);
 
   if (dry) return;
-  let html = await readFile('index.html', 'utf8');
-  html = patch(html, 'REST_RAW', restRows(rest));
-  html = patch(html, 'MCD_RAW', mcdRows(mcd));
-  await writeFile('index.html', html);
-  console.log('\nindex.html updated. Data © OpenStreetMap contributors (ODbL).');
+  html = patch(html, 'REST_RAW', restRows(restAll));
+  html = patch(html, 'MCD_RAW', mcdRows(mcdAll));
+  await writeFile(file, html);
+  console.log('index.html updated. Data © OpenStreetMap contributors (ODbL).');
 }
 
 /* ---------- self test ----------
    Fixtures, not data: a few hand-placed points that each land on one side of a
    rule, so the filters can be checked without touching the network. */
 function selfTest() {
-  const i70 = {
-    ref: 'I 70', st: 'MO',
-    geom: [{ lat: 39.0, lon: -94.0 }, { lat: 39.0, lon: -93.0 }],   // due-east line
-  };
-  const wgrid = grid([{ lat: 39.0, lon: -94.0, geom: i70.geom, ref: i70.ref, st: 'MO' }], 0.5);
-  const jgrid = grid([{ lat: 39.0, lon: -93.5, exit: '41', hwy: 'I-70', st: 'MO' }], 0.5);
   const fail = [];
   const ok = (name, cond) => { if (!cond) fail.push(name); };
+
+  // one junction on a due-east I-70, at -93.5
+  const jgrid = grid([{ lat: 39.0, lon: -93.5, exit: '41' }], 0.5);
 
   ok('normRef I 70', normRef('I 70') === 'I-70');
   ok('normRef I-70;US 40', normRef('I-70;US 40') === 'I-70');
   ok('normRef US 40 rejected', normRef('US 40') === null);
   ok('normRef empty', normRef('') === null);
 
-  // rest area 0.1 mi off the carriageway is in; 2 mi off is out
+  // the ref match has to find the shield in a list and not match a longer number
+  const re = n => new RegExp(refRegex(n));
+  ok('refRegex plain', re('I-70').test('I 70'));
+  ok('refRegex hyphen', re('I-70').test('I-70'));
+  ok('refRegex in a list', re('I-70').test('US 40;I 70'));
+  ok('refRegex trailing', re('I-70').test('I 70;US 40'));
+  ok('refRegex not a prefix', !re('I-7').test('I 70'));
+  ok('refRegex not a suffix', !re('I-70').test('I 470'));
+
+  // shields come out of RAW, deduped, interstates only, in numeric order
+  const html = 'const RAW = [[1,39,-94,"A","MO","","I-70",0,"","",0],'
+             + '[2,39,-95,"B","KS","","I-135",0,"","",0],'
+             + '[3,39,-96,"C","KS","","US Hwy-81",0,"","",0],'
+             + '[4,39,-97,"D","KS","","I-70",0,"","",0]];';
+  ok('shieldsFrom picks interstates only', JSON.stringify(shieldsFrom(html)) === '["I-70","I-135"]');
+
+  // the server filtered by road already, so the shield is simply carried through
   const rest = buildRestAreas([
     { lat: 39.0015, lon: -93.6, tags: { highway: 'rest_area', name: 'Mineola Rest Area', direction: 'eastbound' } },
-    { lat: 39.03,   lon: -93.6, tags: { highway: 'rest_area', name: 'Far From It' } },
-  ], wgrid);
-  ok('rest area on the interstate kept', rest.length === 1);
-  ok('rest area hwy tagged', rest[0]?.hwy === 'I-70');
+    { type: 'way', center: { lat: 39.002, lon: -93.4 }, tags: { highway: 'services', name: 'Plaza' } },
+  ], 'I-70');
+  ok('rest areas carry the shield', rest.length === 2 && rest.every(r => r.hwy === 'I-70'));
   ok('rest area direction read', rest[0]?.dir === 'East');
+  ok('rest area way centre used', rest[1]?.lat === 39.002);
 
-  // McDonald's 0.3 mi from the exit is in; one 0.4 mi from the pavement but
-  // 8 mi from any exit is out — that is the whole point of the junction rule
+  // a McDonald's at the exit keeps it; one eight miles down the road does not,
+  // which is the whole point of measuring from the interchange
   const mcd = buildMcds([
     { lat: 39.004, lon: -93.5, tags: { 'addr:city': 'Concordia', 'addr:state': 'MO' } },
     { lat: 39.006, lon: -93.9, tags: { 'addr:city': 'Nowhere', 'addr:state': 'MO' } },
-  ], jgrid);
-  ok('McDonald\'s at the exit kept', mcd.length === 1);
-  ok('McDonald\'s exit number borrowed', mcd[0]?.exit === '41');
-  ok('McDonald\'s far from any exit dropped', !mcd.some(m => m.city === 'Nowhere'));
+  ], jgrid, 'I-70');
+  ok("McDonald's at the exit kept", mcd.length === 1);
+  ok("McDonald's exit number borrowed", mcd[0]?.exit === '41');
+  ok("McDonald's far from any exit dropped", !mcd.some(m => m.city === 'Nowhere'));
+
+  ok('exitOf reads ref', exitOf({ ref: '41' }) === '41');
+  ok('exitOf takes the first of many', exitOf({ ref: '41;42' }) === '41');
+  ok('exitOf empty', exitOf({}) === '');
 
   // duplicate mappings of one store collapse
   ok('dedupe collapses twins', dedupe([
@@ -318,12 +363,12 @@ function selfTest() {
   ]).length === 1);
 
   // emitters and the marker patch
-  ok('rest row shape', restRows(rest)[0] === '[39.0015,-93.6,"MO","I-70","","Mineola Rest Area","East"]');
+  ok('rest row shape', restRows(rest)[0] === '[39.0015,-93.6,"","I-70","","Mineola Rest Area","East"]');
   ok('mcd row shape', mcdRows(mcd)[0] === '[39.004,-93.5,"Concordia","MO","I-70","41"]');
-  const html = '/* BEGIN MCD_RAW */\nconst MCD_RAW = [];\n/* END MCD_RAW */';
+  const marked = '/* BEGIN MCD_RAW */\nconst MCD_RAW = [];\n/* END MCD_RAW */';
   ok('patch rewrites between markers',
-    patch(html, 'MCD_RAW', ['[1,2]']) === '/* BEGIN MCD_RAW */\nconst MCD_RAW = [\n[1,2]\n];\n/* END MCD_RAW */');
-  ok('patch restores empty', patch(html, 'MCD_RAW', []) === html);
+    patch(marked, 'MCD_RAW', ['[1,2]']) === '/* BEGIN MCD_RAW */\nconst MCD_RAW = [\n[1,2]\n];\n/* END MCD_RAW */');
+  ok('patch restores empty', patch(marked, 'MCD_RAW', []) === marked);
 
   if (fail.length) { console.error('FAIL:\n  ' + fail.join('\n  ')); process.exit(1); }
   console.log('self-test: all checks passed');
