@@ -11,11 +11,14 @@ A map tab draws the interstate network with your corridor lit up.
 
 | Layer | Colour | Source |
 | --- | --- | --- |
-| Love's Travel Stop | red | embedded, `RAW` |
-| Love's Country Store | amber | embedded, `RAW` |
-| Speedco | blue | embedded, `RAW` |
-| Rest Area | green | OpenStreetMap, `REST_RAW` |
-| McDonald's | violet | OpenStreetMap, `MCD_RAW` |
+| Love's Travel Stop | Love's yellow, red hairline | embedded, `RAW` |
+| Rest Area | blue | OpenStreetMap, `REST_RAW` |
+| McDonald's | McDonald's red | OpenStreetMap, `MCD_RAW` |
+
+Only Love's travel/truck stops are carried — Country Stores and Speedco service
+centres are not in `RAW`. The lit corridor on the map is drawn in ink rather
+than a brand colour, so that no route line ever shares a colour with a layer
+sitting on top of it.
 
 Each layer toggles from the map legend or the chips on the route header, and
 the choice is remembered. A layer with no rows behind it renders nothing at
