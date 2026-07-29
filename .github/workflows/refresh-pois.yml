@@ -36,7 +36,9 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # a shield takes about a minute, there are ~35 of them, and a throttled run
+    # spends another 90s per wait — 60 was cutting it far too fine
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
