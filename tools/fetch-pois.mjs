@@ -128,6 +128,23 @@ export function exitOf(tags = {}) {
   return String(v).split(';')[0].trim().slice(0, 12);
 }
 
+/* Names that are not a public rest area, however they were tagged. Brands are
+   filtered in the query too; this is the belt to that pair of braces, and it also
+   catches weigh stations, which are nobody's idea of a place to stop. */
+const COMMERCIAL = new RegExp([
+  "love'?s", 'pilot', 'flying ?j', 'petro stopping', 'quiktrip', 'road ?ranger',
+  'one9', "buc-?ee'?s", 'mr\\.? ?fuel', 'sapp bro', 'onvo', 'ez trip', 'pride travel',
+  'speedway', 'maverik', "roady'?s", 'town pump', 'stamart', 'eagles landing',
+  '\\bta\\b', 'ta express', 'travelcenters?',
+  'travel ?(cent(er|re)|stop|plaza)', 'truck ?stop', 'stopping cent',
+  'weigh(ing)? ?station', 'inspection station', 'port of entry',
+].join('|'), 'i');
+
+/** Is this name a commercial travel centre rather than a public rest area? */
+export function isCommercial(name) {
+  return !!name && COMMERCIAL.test(name);
+}
+
 /** Drop the duplicate mappings of one store. */
 export function dedupe(rows, limitMi = DEDUPE_MI) {
   const g = grid(rows, 0.05), kept = [];
@@ -149,13 +166,16 @@ export function buildRestAreas(elements, hwy) {
     const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
     if (lat == null || lon == null) continue;
     const t = el.tags || {};
+    const name = (t.name || '').slice(0, 40);
+    if (isCommercial(name) || t.brand) continue;
     const d = t.direction || '';
     const dir = /north/i.test(d) ? 'North' : /south/i.test(d) ? 'South'
               : /east/i.test(d) ? 'East' : /west/i.test(d) ? 'West' : '';
-    out.push({
-      lat, lon, st: (t['addr:state'] || '').slice(0, 2), hwy, exit: exitOf(t),
-      name: (t.name || '').slice(0, 40), dir,
-    });
+    /* No exit number. A rest area sits between interchanges and does not have
+       one, and its `ref` tag is its own facility ID — Michigan's Capac Rest Area
+       913, TA site 0530 — or sometimes just the route ("I 5"). Reading that as an
+       exit put a nonsense number on 1,307 cards. Blank is the truthful answer. */
+    out.push({ lat, lon, st: (t['addr:state'] || '').slice(0, 2), hwy, exit: '', name, dir });
   }
   return dedupe(out);
 }
@@ -250,11 +270,15 @@ const Q = {
     way[highway=motorway][ref~"${ref}"]->.i;
     node(w.i)[highway=motorway_junction];
     out;`,
+  /* highway=services is the tag for a commercial motorway plaza, which in the US
+     means Pilot, TA, Flying J — and Love's, which this app already draws as its
+     own layer. Asking for it put 1,472 truck stops into the rest area table. So:
+     rest_area only, and nothing carrying a brand. */
   rest: ref => `[out:json][timeout:120];
     way[highway=motorway][ref~"${ref}"]->.i;
     (
-      node(around.i:${REST_M})[highway~"^(rest_area|services)$"];
-      way(around.i:${REST_M})[highway~"^(rest_area|services)$"];
+      node(around.i:${REST_M})[highway=rest_area][!brand]["brand:wikidata"!~"."];
+      way(around.i:${REST_M})[highway=rest_area][!brand]["brand:wikidata"!~"."];
     );
     out center tags;`,
   mcd: ref => `[out:json][timeout:120];
@@ -337,11 +361,33 @@ function selfTest() {
   // the server filtered by road already, so the shield is simply carried through
   const rest = buildRestAreas([
     { lat: 39.0015, lon: -93.6, tags: { highway: 'rest_area', name: 'Mineola Rest Area', direction: 'eastbound' } },
-    { type: 'way', center: { lat: 39.002, lon: -93.4 }, tags: { highway: 'services', name: 'Plaza' } },
+    { type: 'way', center: { lat: 39.002, lon: -93.4 }, tags: { highway: 'rest_area', name: 'Elm Picnic Area' } },
   ], 'I-70');
   ok('rest areas carry the shield', rest.length === 2 && rest.every(r => r.hwy === 'I-70'));
   ok('rest area direction read', rest[0]?.dir === 'East');
   ok('rest area way centre used', rest[1]?.lat === 39.002);
+
+  /* The two faults that shipped: travel centres filed as rest areas, and their
+     facility IDs read as exit numbers. Both are checked here now. */
+  const junk = buildRestAreas([
+    { lat: 39.001, lon: -93.61, tags: { highway: 'rest_area', name: "Love's Travel Stop", ref: '701' } },
+    { lat: 39.001, lon: -93.62, tags: { highway: 'rest_area', name: 'Pilot Travel Center' } },
+    { lat: 39.001, lon: -93.63, tags: { highway: 'rest_area', name: 'TA' } },
+    { lat: 39.001, lon: -93.64, tags: { highway: 'rest_area', name: 'Flying J Travel Center' } },
+    { lat: 39.001, lon: -93.65, tags: { highway: 'rest_area', name: 'Anywhere', brand: 'Petro' } },
+    { lat: 39.001, lon: -93.66, tags: { highway: 'rest_area', name: 'I-4 Eastbound weighing station' } },
+    { lat: 39.001, lon: -93.67, tags: { highway: 'rest_area', name: 'Capac Rest Area 913', ref: '913' } },
+    { lat: 39.001, lon: -93.68, tags: { highway: 'rest_area', ref: 'I 5' } },
+  ], 'I-70');
+  ok('travel centres rejected', junk.length === 2);
+  ok('the genuine rest areas survive',
+    junk.some(r => r.name === 'Capac Rest Area 913') && junk.some(r => r.name === ''));
+  ok('facility IDs never become exit numbers', junk.every(r => r.exit === ''));
+  ok('isCommercial spots the chains',
+    ["Love's Travel Stop", 'Pilot Travel Center', 'TA', 'Petro Stopping Centers', "Buc-ee's"]
+      .every(isCommercial));
+  ok('isCommercial leaves public stops alone',
+    !['Capac Rest Area 913', 'Tennessee Welcome Center', 'Picnic Area', ''].some(isCommercial));
 
   // a McDonald's at the exit keeps it; one eight miles down the road does not,
   // which is the whole point of measuring from the interchange
