@@ -13,6 +13,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { isCommercial } from './fetch-pois.mjs';
 
 const CONUS = { lat: [24, 50], lon: [-125, -66] };
 const fail = [];
@@ -87,6 +88,12 @@ if (REST) REST.forEach((r, i) => {
   if (!shield(r[3])) bad(at, `highway is not an interstate — ${JSON.stringify(r[3])}`);
   if (![r[2], r[4], r[5], r[6]].every(str)) bad(at, 'state, exit, name and direction must be strings');
   if (r[6] && !['North', 'South', 'East', 'West'].includes(r[6])) bad(at, `odd direction — ${r[6]}`);
+  // a rest area sits between interchanges: it has no exit number, and its `ref`
+  // tag is a facility ID (Capac Rest Area 913) that must never be read as one
+  if (r[4]) bad(at, `rest areas have no exit number — got ${JSON.stringify(r[4])}`);
+  // Pilot, TA, Love's and friends are travel centres, not public rest areas;
+  // Love's in particular is already its own layer and would appear twice
+  if (isCommercial(r[5])) bad(at, `commercial travel centre in the rest area table — ${JSON.stringify(r[5])}`);
 });
 
 const MCD = table('MCD_RAW');
